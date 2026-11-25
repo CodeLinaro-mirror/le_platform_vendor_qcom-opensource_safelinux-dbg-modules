@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
+#include <linux/version.h>
 #include <linux/kallsyms.h>
 #include <linux/kthread.h>
 #include <linux/rbtree.h>
@@ -34,6 +35,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/io.h>
 
 #include <linux/bits.h>
 #include <linux/sched/prio.h>
@@ -107,9 +109,13 @@ cma_release_fn cma_release_t;
 pcpu_nr_pages_fn pcpu_nr_pages_t;
 get_slabinfo_fn get_slabinfo_t;
 si_swapinfo_fn si_swapinfo_t;
+#if (KERNEL_VERSION(7, 0, 0) > LINUX_VERSION_CODE)
 vmalloc_nr_pages_fn vmalloc_nr_pages_t;
+#endif
+#if IS_ENABLED(CONFIG_PAGE_EXTENSION)
 page_ext_get_fn page_ext_get_t;
 page_ext_put_fn page_ext_put_t;
+#endif
 
 static bool md_in_oops_handler;
 static atomic_t md_handle_done;
@@ -184,9 +190,13 @@ static int lookup_core_kernel_symbols(void)
 	KALLSYMS_LOOKUP_FUNCTION(pcpu_nr_pages);
 	KALLSYMS_LOOKUP_FUNCTION(get_slabinfo);
 	KALLSYMS_LOOKUP_FUNCTION(si_swapinfo);
+#if (KERNEL_VERSION(7, 0, 0) > LINUX_VERSION_CODE)
 	KALLSYMS_LOOKUP_FUNCTION(vmalloc_nr_pages);
+#endif
+#if IS_ENABLED(CONFIG_PAGE_EXTENSION)
 	KALLSYMS_LOOKUP_FUNCTION(page_ext_get);
 	KALLSYMS_LOOKUP_FUNCTION(page_ext_put);
+#endif
 	if (error)
 		return error;
 
@@ -677,7 +687,11 @@ static void md_dump_cgroup_state(char *status, struct sched_entity *se_p,
 		md_dump_task_info(task, status, curr);
 		return;
 	}
+#if (KERNEL_VERSION(7, 0, 0) <= LINUX_VERSION_CODE)
+	nr_running = my_q->nr_queued;
+#else
 	nr_running = my_q->nr_running;
+#endif
 	md_dump_align();
 	seq_buf_printf(md_runq_seq_buf, "%s: %d process is grouping\n",
 				   status, nr_running);
@@ -937,7 +951,11 @@ static void md_dump_runqueues(void)
 			       cpu, rq->nr_running, cpu_curr(cpu)->pid);
 		seq_buf_printf(md_runq_seq_buf,
 			       "CFS has %d process\n",
+#if (KERNEL_VERSION(7, 0, 0) <= LINUX_VERSION_CODE)
+			       cfs->nr_queued);
+#else
 			       cfs->nr_running);
+#endif
 		md_dump_cfs_rq(cfs, cpu_curr(cpu));
 		seq_buf_printf(md_runq_seq_buf,
 			       "RT has %d process\n",
@@ -1519,6 +1537,67 @@ static void register_pstore_info(void)
 	}
 }
 
+#define DCC_SRAM_SIZE_INFO		0x08
+#define DCC_RAM_KB_SIZE_MASK		GENMASK(8, 0)
+
+static void register_dcc_region(const char *name, u64 phys, u64 size)
+{
+	struct md_region md_entry;
+
+	strscpy(md_entry.name, name, sizeof(md_entry.name));
+	md_entry.phys_addr = phys;
+	md_entry.virt_addr = phys;
+	md_entry.size = ALIGN(size, 4);
+
+	if (msm_minidump_add_region(&md_entry) < 0)
+		pr_err("Failed to add %s in Minidump\n", name);
+}
+
+static void register_dcc_regions(void)
+{
+	struct device_node *node;
+	struct resource cfg_res, sram_res;
+	void __iomem *cfg_base;
+	u32 dcc_offset = 0;
+	u64 sram_phys, sram_size;
+
+	node = of_find_compatible_node(NULL, NULL, "qcom,dcc-v3");
+	if (IS_ERR_OR_NULL(node))
+		node = of_find_compatible_node(NULL, NULL, "qcom,dcc");
+	if (IS_ERR_OR_NULL(node)) {
+		pr_warn("DCC node not found, skip DCC minidump registration\n");
+		return;
+	}
+
+	/* reg[0] = DCC CFG register block, reg[1] = HLOS DCC SRAM window */
+	if (of_address_to_resource(node, 0, &cfg_res) ||
+	    of_address_to_resource(node, 1, &sram_res)) {
+		pr_err("Failed to get DCC reg resources\n");
+		goto out;
+	}
+
+	register_dcc_region("DCC_CFG", cfg_res.start, resource_size(&cfg_res));
+	of_property_read_u32(node, "qcom,dcc-offset", &dcc_offset);
+	sram_phys = sram_res.start - dcc_offset;
+	cfg_base = ioremap(cfg_res.start, resource_size(&cfg_res));
+	if (!cfg_base) {
+		pr_err("Failed to ioremap DCC CFG for SRAM size\n");
+		goto out;
+	}
+
+	sram_size = (u64)(readl(cfg_base + DCC_SRAM_SIZE_INFO) &
+			  DCC_RAM_KB_SIZE_MASK) << 10;
+	iounmap(cfg_base);
+	if (!sram_size) {
+		pr_err("Invalid DCC SRAM size, skip DCC_SRAM region\n");
+		goto out;
+	}
+
+	register_dcc_region("DCC_SRAM", sram_phys, sram_size);
+out:
+	of_node_put(node);
+}
+
 static int boot_log_dump_thread_func(void *arg)
 {
 	size_t text_len;
@@ -1655,9 +1734,16 @@ void boot_log_dump_exit(void)
 	boot_log_buf = NULL;
 }
 
+#if (KERNEL_VERSION(7, 0, 0) <= LINUX_VERSION_CODE)
+static void md_kmsg_dump(struct kmsg_dumper *dumper,
+			struct kmsg_dump_detail *detail)
+{
+	enum kmsg_dump_reason reason = detail->reason;
+#else
 static void md_kmsg_dump(struct kmsg_dumper *dumper,
 			enum kmsg_dump_reason reason)
 {
+#endif
 	struct kmsg_dump_iter iter;
 	const char      *why;
 	char *dst = kmsg_buf;
@@ -1726,6 +1812,7 @@ int msm_minidump_log_init(void)
 	register_current_stack();
 	register_suspend_context();
 	register_pstore_info();
+	register_dcc_regions();
 	md_register_module_data();
 	md_register_panic_data();
 	atomic_notifier_chain_register(&panic_notifier_list, &md_panic_blk);
